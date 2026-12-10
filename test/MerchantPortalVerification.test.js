@@ -19,7 +19,15 @@ const {
   generateQRSvg,
   isValidPayoutAddress,
   isLoopbackUrl,
+  isPrivateOrLanAddress,
+  isPublicHttpsCheckoutUrl,
+  getCheckoutBaseUrl,
+  buildStatelessRequestId,
+  parseStatelessRequestId,
 } = require("../frontend/qr/generateLink.js");
+const { BillingStore } = require("../backend/store/billingStore.js");
+const fs = require("fs");
+const path = require("path");
 
 describe("Merchant Portal & QR Link Verification", function () {
   const VALID_PAYOUT = "0x25bd9dA57aFBeC2543a4e80975f43C3B095A0d81";
@@ -177,6 +185,168 @@ describe("Merchant Portal & QR Link Verification", function () {
       expect(session.plan.firstDueTime).to.be.at.least(now + 115);
       expect(session.plan.signingDeadline).to.equal(session.plan.firstDueTime);
       expect(session.plan.expiry).to.equal(session.plan.firstDueTime + 3600);
+    });
+  });
+
+  describe("5. Public HTTPS Base URL & Private LAN Address Detection", function () {
+    it("identifies private LAN and loopback hostnames / IPs", function () {
+      expect(isPrivateOrLanAddress("localhost")).to.be.true;
+      expect(isPrivateOrLanAddress("127.0.0.1")).to.be.true;
+      expect(isPrivateOrLanAddress("10.0.0.5")).to.be.true;
+      expect(isPrivateOrLanAddress("192.168.1.50")).to.be.true;
+      expect(isPrivateOrLanAddress("172.16.0.1")).to.be.true;
+      expect(isPrivateOrLanAddress("172.31.255.255")).to.be.true;
+      expect(isPrivateOrLanAddress("example.local")).to.be.true;
+    });
+
+    it("identifies valid public hostnames and domains", function () {
+      expect(isPrivateOrLanAddress("acme-kenkei.vercel.app")).to.be.false;
+      expect(isPrivateOrLanAddress("acme-demo.onrender.com")).to.be.false;
+      expect(isPrivateOrLanAddress("acme.up.railway.app")).to.be.false;
+      expect(isPrivateOrLanAddress("subdomain.trycloudflare.com")).to.be.false;
+    });
+
+    it("verifies public HTTPS checkout URLs", function () {
+      expect(isPublicHttpsCheckoutUrl("https://acme-demo.onrender.com")).to.be.true;
+      expect(isPublicHttpsCheckoutUrl("https://subdomain.trycloudflare.com/checkout")).to.be.true;
+      expect(isPublicHttpsCheckoutUrl("http://acme-demo.onrender.com")).to.be.false; // HTTP rejected
+      expect(isPublicHttpsCheckoutUrl("https://localhost:3000")).to.be.false; // Localhost rejected
+      expect(isPublicHttpsCheckoutUrl("https://192.168.1.100:3000")).to.be.false; // Private IP rejected
+    });
+
+    describe("Platform URL environment resolution", function () {
+      const savedEnv = {};
+      const keys = [
+        "CHECKOUT_BASE_URL",
+        "PHONE_CHECKOUT_BASE_URL",
+        "RENDER_EXTERNAL_URL",
+        "RAILWAY_PUBLIC_DOMAIN",
+        "FLY_APP_NAME",
+        "VERCEL_PROJECT_PRODUCTION_URL",
+        "VERCEL_URL",
+      ];
+
+      beforeEach(function () {
+        for (const k of keys) {
+          savedEnv[k] = process.env[k];
+          delete process.env[k];
+        }
+      });
+
+      afterEach(function () {
+        for (const k of keys) {
+          if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
+          else delete process.env[k];
+        }
+      });
+
+      it("prefers CHECKOUT_BASE_URL and falls back to Render, Railway, Fly.io, or Vercel host variables", function () {
+        process.env.RENDER_EXTERNAL_URL = "https://acmecorp-smart-mandates.onrender.com";
+        expect(getCheckoutBaseUrl()).to.equal("https://acmecorp-smart-mandates.onrender.com");
+
+        delete process.env.RENDER_EXTERNAL_URL;
+        process.env.RAILWAY_PUBLIC_DOMAIN = "acmecorp-prod.up.railway.app";
+        expect(getCheckoutBaseUrl()).to.equal("https://acmecorp-prod.up.railway.app");
+
+        delete process.env.RAILWAY_PUBLIC_DOMAIN;
+        process.env.FLY_APP_NAME = "acmecorp-smart-mandates";
+        expect(getCheckoutBaseUrl()).to.equal("https://acmecorp-smart-mandates.fly.dev");
+
+        delete process.env.FLY_APP_NAME;
+        process.env.VERCEL_PROJECT_PRODUCTION_URL = "acme-kenkei.vercel.app";
+        expect(getCheckoutBaseUrl()).to.equal("https://acme-kenkei.vercel.app");
+
+        process.env.CHECKOUT_BASE_URL = "https://custom.acmecorp.example";
+        expect(getCheckoutBaseUrl()).to.equal("https://custom.acmecorp.example");
+      });
+
+      it("generates and verifies stateless HMAC request IDs matching req_<24 hex>", function () {
+        const config = { contracts: { SmartMandate: { address: "0x5215246eFEE31ad3eF5AE50E3E18B001C367312C" } } };
+        const now = Math.floor(Date.now() / 1000);
+        const reqId = buildStatelessRequestId(now, config);
+        expect(reqId).to.match(/^req_[a-f0-9]{24}$/);
+
+        const parsed = parseStatelessRequestId(reqId, config);
+        expect(parsed).to.not.be.null;
+        expect(parsed.createdAt).to.equal(now);
+
+        // Tampering fails verification
+        const tampered = reqId.slice(0, -1) + (reqId.endsWith("0") ? "1" : "0");
+        expect(parseStatelessRequestId(tampered, config)).to.be.null;
+      });
+    });
+  });
+
+  describe("6. BillingStore Persistent Storage & Restart Recovery", function () {
+    const testDir = path.join(__dirname, "..", "data", "test-persistence");
+
+    beforeEach(function () {
+      if (fs.existsSync(testDir)) {
+        fs.rmSync(testDir, { recursive: true, force: true });
+      }
+    });
+
+    afterEach(function () {
+      if (fs.existsSync(testDir)) {
+        fs.rmSync(testDir, { recursive: true, force: true });
+      }
+    });
+
+    it("survives restart: preserves cursor, invoices, and mandates across store instances", function () {
+      // 1. First instance writes cursor and invoices
+      const store1 = new BillingStore({
+        chainId: 11155111,
+        contractAddress: "0x5215246eFEE31ad3eF5AE50E3E18B001C367312C",
+        storeDir: testDir,
+        deploymentBlock: 12200724,
+      });
+
+      expect(store1.getCursor().lastScannedBlock).to.equal(12200724);
+
+      // Advance cursor and record invoice
+      store1.updateCursor(12200800, 1700000000);
+      store1.saveMandate({
+        mandateId: "0xmandate123",
+        subscriber: "0x746E442acCc4853FaA9C69fBF1021644e0f700aF",
+        merchant: "0x25bd9dA57aFBeC2543a4e80975f43C3B095A0d81",
+        status: "ACTIVE",
+        maxCharges: 3,
+        interval: 120,
+        firstDueTime: 1700000000,
+        amount: "5000000000000000000",
+      });
+      store1.updateInvoice("0xmandate123", 0, {
+        state: "SETTLED",
+        txHash: "0xtesttxhash",
+        settledAt: 1700000050,
+      });
+
+      // Verify state file was written to disk
+      const files = fs.readdirSync(testDir);
+      expect(files.some(f => f.startsWith("billing-11155111"))).to.be.true;
+
+      // 2. Second instance (simulating restart) loads from same directory
+      const store2 = new BillingStore({
+        chainId: 11155111,
+        contractAddress: "0x5215246eFEE31ad3eF5AE50E3E18B001C367312C",
+        storeDir: testDir,
+        deploymentBlock: 12200724,
+      });
+
+      // Cursor should be restored
+      expect(store2.getCursor().lastScannedBlock).to.equal(12200800);
+      expect(store2.getCursor().lastScannedTimestamp).to.equal(1700000000);
+
+      // Mandate should be restored
+      const mandate = store2.getMandate("0xmandate123");
+      expect(mandate).to.not.be.null;
+      expect(mandate.subscriber).to.equal("0x746e442accc4853faa9c69fbf1021644e0f700af");
+
+      // Invoice should be restored
+      const invoice = store2.getInvoice("0xmandate123", 0);
+      expect(invoice).to.not.be.null;
+      expect(invoice.state).to.equal("SETTLED");
+      expect(invoice.txHash).to.equal("0xtesttxhash");
     });
   });
 });

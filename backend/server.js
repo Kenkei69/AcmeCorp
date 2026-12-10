@@ -39,6 +39,7 @@ const {
   isLoopbackUrl,
   getCheckoutBaseUrl,
   buildCheckoutUrl,
+  parseStatelessRequestId,
 } = require("../frontend/qr/generateLink.js");
 const BillingStore = require("./store/billingStore");
 const ChargeWorker = require("./chargeWorker");
@@ -103,15 +104,26 @@ function getStore() {
       chainId: config.network.chainId || 31337,
       contractAddress: contractAddr,
       deploymentBlock: deploymentBlock,
+      storeDir: process.env.DATA_DIR || process.env.STORE_DIR,
     });
   }
   return globalStore;
 }
 
+function isSepoliaMode(config) {
+  return Boolean(
+    process.env.NETWORK === "sepolia" ||
+      process.env.CHAIN_ID === "11155111" ||
+      (config && config.network && config.network.chainId === 11155111)
+  );
+}
+
 function getWorker() {
   if (!globalWorker) {
     const config = loadContractsConfig();
-    const rpcUrl = config.network.rpcUrl || "http://127.0.0.1:8545";
+    const isSepolia = isSepoliaMode(config);
+    // Prefer server-side SEPOLIA_RPC_URL so private RPC credentials stay off client endpoints.
+    const rpcUrl = (isSepolia && process.env.SEPOLIA_RPC_URL) || config.network.rpcUrl || "http://127.0.0.1:8545";
     const provider = new ethers.JsonRpcProvider(rpcUrl);
     // Use dedicated keeper private key from environment or fallback to Hardhat account #3
     const keeperPrivateKey = process.env.KEEPER_PRIVATE_KEY || "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6";
@@ -179,7 +191,7 @@ async function mintTokensToAddress(recipientAddress, amountUnits = "150000000000
   return json.result; // tx hash
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const parsedUrl = url.parse(req.url, true);
   const pathname = parsedUrl.pathname;
   const method = req.method;
@@ -196,6 +208,20 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    // 0. Healthcheck endpoint for cloud platforms (Render, Fly.io, Railway)
+    if (pathname === "/healthz" && method === "GET") {
+      const config = loadContractsConfig();
+      const store = getStore();
+      sendJson(res, 200, {
+        ok: true,
+        chainId: config.network.chainId,
+        network: config.network.name || (isSepoliaMode(config) ? "sepolia" : "localhost"),
+        keeperActive: Boolean(globalWorker && globalWorker.timer),
+        lastScannedBlock: store.getCursor().lastScannedBlock,
+      });
+      return;
+    }
+
     // 1. API: Create New Checkout Session
     if (pathname === "/api/checkout/new" && method === "POST") {
       try {
@@ -220,7 +246,17 @@ const server = http.createServer(async (req, res) => {
     // 2. API: Fetch Checkout Session by Request ID
     if (pathname.startsWith("/api/checkout/") && method === "GET") {
       const requestId = pathname.split("/api/checkout/")[1];
-      const session = activeSessions.get(requestId);
+      let session = activeSessions.get(requestId);
+
+      // Reconstruct HMAC-signed stateless sessions across serverless cold starts
+      if (!session && process.env.VERCEL) {
+        const config = loadContractsConfig();
+        const parsed = parseStatelessRequestId(requestId, config);
+        if (parsed) {
+          session = createCheckoutSession({ createdAt: parsed.createdAt, requestId });
+          activeSessions.set(requestId, session);
+        }
+      }
 
       if (!session) {
         sendJson(res, 404, { error: "Session not found" });
@@ -247,7 +283,7 @@ const server = http.createServer(async (req, res) => {
 
     // 4. API: Local Faucet Minting (Disabled in Sepolia mode)
     if (pathname === "/api/faucet" && method === "POST") {
-      const isSepolia = process.env.NETWORK === "sepolia" || process.env.CHAIN_ID === "11155111";
+      const isSepolia = isSepoliaMode(loadContractsConfig());
       if (isSepolia) {
         sendJson(res, 403, { error: "Public faucet is disabled in Sepolia network mode. Tokens are distributed by authorized operator." });
         return;
@@ -275,7 +311,7 @@ const server = http.createServer(async (req, res) => {
     // 5. API: Dynamic Network info
     if (pathname === "/api/network" && method === "GET") {
       const config = loadContractsConfig();
-      const isSepolia = config.network.chainId === 11155111 || process.env.NETWORK === "sepolia";
+      const isSepolia = isSepoliaMode(config);
       const baseUrl = getCheckoutBaseUrl();
       const loopback = baseUrl ? isLoopbackUrl(baseUrl) : null;
       sendJson(res, 200, {
@@ -299,6 +335,23 @@ const server = http.createServer(async (req, res) => {
     // 6. Phase 3A API: Get All Invoices & Billing History
     if (pathname === "/api/invoices" && method === "GET") {
       const store = getStore();
+      if (process.env.VERCEL && isSepoliaMode(loadContractsConfig())) {
+        try {
+          const config = loadContractsConfig();
+          const rpcUrl = process.env.SEPOLIA_RPC_URL || config.network.rpcUrl;
+          const provider = new ethers.JsonRpcProvider(rpcUrl);
+          const readWorker = new ChargeWorker({
+            provider,
+            signer: new ethers.VoidSigner(ethers.ZeroAddress, provider),
+            smartMandate: new ethers.Contract(config.contracts.SmartMandate.address, config.contracts.SmartMandate.abi, provider),
+            store,
+            deploymentBlock: config.contracts.SmartMandate.deploymentBlock || config.network.deploymentBlock || 0,
+          });
+          await readWorker.syncEvents();
+        } catch (syncErr) {
+          console.warn("[Vercel] Read-only event sync skipped:", syncErr.message);
+        }
+      }
       const invoices = store.getAllInvoices();
       const mandates = store.getAllMandates();
       const cursor = store.getCursor();
@@ -308,7 +361,7 @@ const server = http.createServer(async (req, res) => {
 
     // 7. Phase 3A API: Trigger One Worker Tick (Disabled in Sepolia mode)
     if (pathname === "/api/worker/tick" && method === "POST") {
-      const isSepolia = process.env.NETWORK === "sepolia" || process.env.CHAIN_ID === "11155111";
+      const isSepolia = isSepoliaMode(loadContractsConfig());
       if (isSepolia) {
         sendJson(res, 403, { error: "Manual worker tick endpoint is disabled in Sepolia mode. Background daemon executes scheduled ticks." });
         return;
@@ -352,7 +405,9 @@ const server = http.createServer(async (req, res) => {
     console.error("Server error:", err);
     sendJson(res, 500, { error: "Internal Server Error", details: err.message });
   }
-});
+}
+
+const server = http.createServer(handleRequest);
 
 function startServer(port = PORT) {
   return new Promise((resolve) => {
@@ -365,7 +420,7 @@ function startServer(port = PORT) {
       console.log(`======================================================\n`);
 
       const config = loadContractsConfig();
-      const isSepolia = process.env.NETWORK === "sepolia" || process.env.CHAIN_ID === "11155111" || (config && config.network && config.network.chainId === 11155111);
+      const isSepolia = isSepoliaMode(config);
       if (isSepolia) {
         const worker = getWorker();
         worker.start();
@@ -377,8 +432,21 @@ function startServer(port = PORT) {
   });
 }
 
+function shutdownGracefully(signal) {
+  console.log(`\n[Server] Received ${signal}, shutting down keeper and HTTP server...`);
+  if (globalWorker) {
+    globalWorker.stop();
+  }
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+
 if (require.main === module) {
+  process.on("SIGTERM", () => shutdownGracefully("SIGTERM"));
+  process.on("SIGINT", () => shutdownGracefully("SIGINT"));
   startServer();
 }
 
-module.exports = { server, startServer, activeSessions, getStore, getWorker };
+module.exports = { server, handleRequest, startServer, activeSessions, getStore, getWorker };

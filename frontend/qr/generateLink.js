@@ -92,10 +92,111 @@ function isLoopbackUrl(urlStr) {
 }
 
 /**
- * Returns configured checkout base URL from environment if present.
+ * Checks whether a URL points to a private LAN range or loopback.
+ * @param {string} urlStr
+ * @returns {boolean}
+ */
+function isPrivateOrLanAddress(urlStr) {
+  if (!urlStr || typeof urlStr !== "string") return false;
+  try {
+    const parsed = new URL(urlStr.includes("://") ? urlStr : `http://${urlStr}`);
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "0.0.0.0" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local")
+    ) {
+      return true;
+    }
+    if (host.startsWith("10.") || host.startsWith("192.168.")) {
+      return true;
+    }
+    const match = host.match(/^172\.(\d+)\./);
+    if (match) {
+      const second = parseInt(match[1], 10);
+      if (second >= 16 && second <= 31) return true;
+    }
+    return false;
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
+ * Verifies if a checkout URL is a valid public HTTPS URL (neither loopback nor private LAN).
+ * @param {string} urlStr
+ * @returns {boolean}
+ */
+function isPublicHttpsCheckoutUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== "string") return false;
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "https:") return false;
+    return !isPrivateOrLanAddress(urlStr);
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
+ * Returns configured checkout base URL from environment or platform-provided public origin.
  */
 function getCheckoutBaseUrl() {
-  return process.env.CHECKOUT_BASE_URL || process.env.PHONE_CHECKOUT_BASE_URL || null;
+  const direct =
+    process.env.CHECKOUT_BASE_URL ||
+    process.env.PHONE_CHECKOUT_BASE_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    null;
+  if (direct) return direct.trim();
+
+  if (process.env.RAILWAY_PUBLIC_DOMAIN) {
+    const dom = process.env.RAILWAY_PUBLIC_DOMAIN.trim();
+    return /^https?:\/\//i.test(dom) ? dom : `https://${dom}`;
+  }
+  if (process.env.FLY_APP_NAME) {
+    return `https://${process.env.FLY_APP_NAME.trim()}.fly.dev`;
+  }
+  const vercelHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
+  if (vercelHost) {
+    const cleanHost = vercelHost.trim();
+    return /^https?:\/\//i.test(cleanHost) ? cleanHost : `https://${cleanHost}`;
+  }
+  return null;
+}
+
+function getStatelessSessionKey(config) {
+  return process.env.SESSION_SECRET || config?.contracts?.SmartMandate?.address || "acmecorp-smart-mandate";
+}
+
+function buildStatelessRequestId(createdAtSec, config) {
+  const tsHex = (createdAtSec >>> 0).toString(16).padStart(8, "0");
+  const sig = crypto
+    .createHmac("sha256", getStatelessSessionKey(config))
+    .update(tsHex)
+    .digest("hex")
+    .slice(0, 16);
+  return `req_${tsHex}${sig}`;
+}
+
+function parseStatelessRequestId(requestId, config) {
+  if (typeof requestId !== "string" || !/^req_[a-f0-9]{24}$/i.test(requestId)) {
+    return null;
+  }
+  const body = requestId.slice(4).toLowerCase();
+  const tsHex = body.slice(0, 8);
+  const sigHex = body.slice(8);
+  const expectedSig = crypto
+    .createHmac("sha256", getStatelessSessionKey(config))
+    .update(tsHex)
+    .digest("hex")
+    .slice(0, 16);
+  if (!crypto.timingSafeEqual(Buffer.from(sigHex, "hex"), Buffer.from(expectedSig, "hex"))) {
+    return null;
+  }
+  return { createdAt: parseInt(tsHex, 16) };
 }
 
 /**
@@ -130,7 +231,6 @@ function generateQRSvg(url) {
  */
 function createCheckoutSession(options = {}) {
   const config = loadContractsConfig();
-  const requestId = "req_" + crypto.randomBytes(12).toString("hex");
 
   // Validate merchant payout address
   const merchantPayoutAddress = options.merchantAddress || options.payoutAddress || config.demoDefaults?.merchantAddress;
@@ -140,7 +240,12 @@ function createCheckoutSession(options = {}) {
     throw err;
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
+  const nowSec = options.createdAt || Math.floor(Date.now() / 1000);
+  const requestId =
+    options.requestId ||
+    (process.env.VERCEL
+      ? buildStatelessRequestId(nowSec, config)
+      : "req_" + crypto.randomBytes(12).toString("hex"));
   const checkoutTtlSec = options.ttlSec || 15 * 60; // 15-minute validity for the QR link
   const checkoutExpiresAt = nowSec + checkoutTtlSec;
 
@@ -218,7 +323,11 @@ module.exports = {
   loadContractsConfig,
   isValidPayoutAddress,
   isLoopbackUrl,
+  isPrivateOrLanAddress,
+  isPublicHttpsCheckoutUrl,
   getCheckoutBaseUrl,
+  buildStatelessRequestId,
+  parseStatelessRequestId,
 };
 
 if (require.main === module) {

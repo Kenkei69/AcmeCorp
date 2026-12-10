@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: acmecorp-smart-mandates
+    runtime: node
+    plan: starter
+    region: singapore
+    branch: public-demo-prep
+    buildCommand: npm install --omit=dev
+    startCommand: node backend/server.js
+    healthCheckPath: /healthz
+    numInstances: 1
+    disk:
+      name: acmecorp-billing-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NETWORK
+        value: sepolia
+      - key: DATA_DIR
+        value: /var/data
+      - key: CONFIRMATIONS_REQUIRED
+        value: "1"
+      - key: BANK_PROVIDER
+        value: mock
+      - key: SEPOLIA_RPC_URL
+        sync: false
+      - key: KEEPER_PRIVATE_KEY
+        sync: false
+      - key: MERCHANT_ADDRESS
+        sync: false

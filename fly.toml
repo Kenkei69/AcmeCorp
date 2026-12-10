@@ -1,0 +1,31 @@
+app = "acmecorp-smart-mandates"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NETWORK = "sepolia"
+  PORT = "3000"
+  DATA_DIR = "/data"
+  CONFIRMATIONS_REQUIRED = "1"
+  BANK_PROVIDER = "mock"
+
+[[mounts]]
+  source = "acmecorp_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "5s"
