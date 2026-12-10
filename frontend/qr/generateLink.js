@@ -159,7 +159,44 @@ function getCheckoutBaseUrl() {
   if (process.env.FLY_APP_NAME) {
     return `https://${process.env.FLY_APP_NAME.trim()}.fly.dev`;
   }
+  const vercelHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
+  if (vercelHost) {
+    const cleanHost = vercelHost.trim();
+    return /^https?:\/\//i.test(cleanHost) ? cleanHost : `https://${cleanHost}`;
+  }
   return null;
+}
+
+function getStatelessSessionKey(config) {
+  return process.env.SESSION_SECRET || config?.contracts?.SmartMandate?.address || "acmecorp-smart-mandate";
+}
+
+function buildStatelessRequestId(createdAtSec, config) {
+  const tsHex = (createdAtSec >>> 0).toString(16).padStart(8, "0");
+  const sig = crypto
+    .createHmac("sha256", getStatelessSessionKey(config))
+    .update(tsHex)
+    .digest("hex")
+    .slice(0, 16);
+  return `req_${tsHex}${sig}`;
+}
+
+function parseStatelessRequestId(requestId, config) {
+  if (typeof requestId !== "string" || !/^req_[a-f0-9]{24}$/i.test(requestId)) {
+    return null;
+  }
+  const body = requestId.slice(4).toLowerCase();
+  const tsHex = body.slice(0, 8);
+  const sigHex = body.slice(8);
+  const expectedSig = crypto
+    .createHmac("sha256", getStatelessSessionKey(config))
+    .update(tsHex)
+    .digest("hex")
+    .slice(0, 16);
+  if (!crypto.timingSafeEqual(Buffer.from(sigHex, "hex"), Buffer.from(expectedSig, "hex"))) {
+    return null;
+  }
+  return { createdAt: parseInt(tsHex, 16) };
 }
 
 /**
@@ -194,7 +231,6 @@ function generateQRSvg(url) {
  */
 function createCheckoutSession(options = {}) {
   const config = loadContractsConfig();
-  const requestId = "req_" + crypto.randomBytes(12).toString("hex");
 
   // Validate merchant payout address
   const merchantPayoutAddress = options.merchantAddress || options.payoutAddress || config.demoDefaults?.merchantAddress;
@@ -204,7 +240,12 @@ function createCheckoutSession(options = {}) {
     throw err;
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
+  const nowSec = options.createdAt || Math.floor(Date.now() / 1000);
+  const requestId =
+    options.requestId ||
+    (process.env.VERCEL
+      ? buildStatelessRequestId(nowSec, config)
+      : "req_" + crypto.randomBytes(12).toString("hex"));
   const checkoutTtlSec = options.ttlSec || 15 * 60; // 15-minute validity for the QR link
   const checkoutExpiresAt = nowSec + checkoutTtlSec;
 
@@ -285,6 +326,8 @@ module.exports = {
   isPrivateOrLanAddress,
   isPublicHttpsCheckoutUrl,
   getCheckoutBaseUrl,
+  buildStatelessRequestId,
+  parseStatelessRequestId,
 };
 
 if (require.main === module) {

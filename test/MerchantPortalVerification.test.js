@@ -22,6 +22,8 @@ const {
   isPrivateOrLanAddress,
   isPublicHttpsCheckoutUrl,
   getCheckoutBaseUrl,
+  buildStatelessRequestId,
+  parseStatelessRequestId,
 } = require("../frontend/qr/generateLink.js");
 const { BillingStore } = require("../backend/store/billingStore.js");
 const fs = require("fs");
@@ -220,6 +222,8 @@ describe("Merchant Portal & QR Link Verification", function () {
         "RENDER_EXTERNAL_URL",
         "RAILWAY_PUBLIC_DOMAIN",
         "FLY_APP_NAME",
+        "VERCEL_PROJECT_PRODUCTION_URL",
+        "VERCEL_URL",
       ];
 
       beforeEach(function () {
@@ -236,7 +240,7 @@ describe("Merchant Portal & QR Link Verification", function () {
         }
       });
 
-      it("prefers CHECKOUT_BASE_URL and falls back to Render, Railway, or Fly.io host variables", function () {
+      it("prefers CHECKOUT_BASE_URL and falls back to Render, Railway, Fly.io, or Vercel host variables", function () {
         process.env.RENDER_EXTERNAL_URL = "https://acmecorp-smart-mandates.onrender.com";
         expect(getCheckoutBaseUrl()).to.equal("https://acmecorp-smart-mandates.onrender.com");
 
@@ -248,8 +252,27 @@ describe("Merchant Portal & QR Link Verification", function () {
         process.env.FLY_APP_NAME = "acmecorp-smart-mandates";
         expect(getCheckoutBaseUrl()).to.equal("https://acmecorp-smart-mandates.fly.dev");
 
+        delete process.env.FLY_APP_NAME;
+        process.env.VERCEL_PROJECT_PRODUCTION_URL = "acme-kenkei.vercel.app";
+        expect(getCheckoutBaseUrl()).to.equal("https://acme-kenkei.vercel.app");
+
         process.env.CHECKOUT_BASE_URL = "https://custom.acmecorp.example";
         expect(getCheckoutBaseUrl()).to.equal("https://custom.acmecorp.example");
+      });
+
+      it("generates and verifies stateless HMAC request IDs matching req_<24 hex>", function () {
+        const config = { contracts: { SmartMandate: { address: "0x5215246eFEE31ad3eF5AE50E3E18B001C367312C" } } };
+        const now = Math.floor(Date.now() / 1000);
+        const reqId = buildStatelessRequestId(now, config);
+        expect(reqId).to.match(/^req_[a-f0-9]{24}$/);
+
+        const parsed = parseStatelessRequestId(reqId, config);
+        expect(parsed).to.not.be.null;
+        expect(parsed.createdAt).to.equal(now);
+
+        // Tampering fails verification
+        const tampered = reqId.slice(0, -1) + (reqId.endsWith("0") ? "1" : "0");
+        expect(parseStatelessRequestId(tampered, config)).to.be.null;
       });
     });
   });

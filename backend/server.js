@@ -39,6 +39,7 @@ const {
   isLoopbackUrl,
   getCheckoutBaseUrl,
   buildCheckoutUrl,
+  parseStatelessRequestId,
 } = require("../frontend/qr/generateLink.js");
 const BillingStore = require("./store/billingStore");
 const ChargeWorker = require("./chargeWorker");
@@ -190,7 +191,7 @@ async function mintTokensToAddress(recipientAddress, amountUnits = "150000000000
   return json.result; // tx hash
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const parsedUrl = url.parse(req.url, true);
   const pathname = parsedUrl.pathname;
   const method = req.method;
@@ -245,7 +246,17 @@ const server = http.createServer(async (req, res) => {
     // 2. API: Fetch Checkout Session by Request ID
     if (pathname.startsWith("/api/checkout/") && method === "GET") {
       const requestId = pathname.split("/api/checkout/")[1];
-      const session = activeSessions.get(requestId);
+      let session = activeSessions.get(requestId);
+
+      // Reconstruct HMAC-signed stateless sessions across serverless cold starts
+      if (!session && process.env.VERCEL) {
+        const config = loadContractsConfig();
+        const parsed = parseStatelessRequestId(requestId, config);
+        if (parsed) {
+          session = createCheckoutSession({ createdAt: parsed.createdAt, requestId });
+          activeSessions.set(requestId, session);
+        }
+      }
 
       if (!session) {
         sendJson(res, 404, { error: "Session not found" });
@@ -324,6 +335,23 @@ const server = http.createServer(async (req, res) => {
     // 6. Phase 3A API: Get All Invoices & Billing History
     if (pathname === "/api/invoices" && method === "GET") {
       const store = getStore();
+      if (process.env.VERCEL && isSepoliaMode(loadContractsConfig())) {
+        try {
+          const config = loadContractsConfig();
+          const rpcUrl = process.env.SEPOLIA_RPC_URL || config.network.rpcUrl;
+          const provider = new ethers.JsonRpcProvider(rpcUrl);
+          const readWorker = new ChargeWorker({
+            provider,
+            signer: new ethers.VoidSigner(ethers.ZeroAddress, provider),
+            smartMandate: new ethers.Contract(config.contracts.SmartMandate.address, config.contracts.SmartMandate.abi, provider),
+            store,
+            deploymentBlock: config.contracts.SmartMandate.deploymentBlock || config.network.deploymentBlock || 0,
+          });
+          await readWorker.syncEvents();
+        } catch (syncErr) {
+          console.warn("[Vercel] Read-only event sync skipped:", syncErr.message);
+        }
+      }
       const invoices = store.getAllInvoices();
       const mandates = store.getAllMandates();
       const cursor = store.getCursor();
@@ -377,7 +405,9 @@ const server = http.createServer(async (req, res) => {
     console.error("Server error:", err);
     sendJson(res, 500, { error: "Internal Server Error", details: err.message });
   }
-});
+}
+
+const server = http.createServer(handleRequest);
 
 function startServer(port = PORT) {
   return new Promise((resolve) => {
@@ -419,4 +449,4 @@ if (require.main === module) {
   startServer();
 }
 
-module.exports = { server, startServer, activeSessions, getStore, getWorker };
+module.exports = { server, handleRequest, startServer, activeSessions, getStore, getWorker };

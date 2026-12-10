@@ -8,9 +8,13 @@
  */
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
-const DEFAULT_STORE_DIR = process.env.DATA_DIR || process.env.STORE_DIR || path.join(__dirname, "..", "..", "data");
+const DEFAULT_STORE_DIR =
+  process.env.DATA_DIR ||
+  process.env.STORE_DIR ||
+  (process.env.VERCEL ? path.join(os.tmpdir(), "acmecorp-data") : path.join(__dirname, "..", "..", "data"));
 
 class BillingStore {
   constructor(options = {}) {

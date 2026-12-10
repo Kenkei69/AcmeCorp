@@ -80,8 +80,10 @@ class ChargeWorker {
       return await this.smartMandate.queryFilter(filter, fromBlock, targetBlock);
     } catch (err) {
       const msg = (err && (err.message || String(err))) || "";
-      const isPruned = /pruned history/i.test(msg) || (err && err.error && err.error.code === 4444);
-      if (!isPruned) {
+      const isRangeOrPruned =
+        /pruned history|maximum block range|block range/i.test(msg) ||
+        (err && err.error && (err.error.code === 4444 || err.error.code === -32005 || err.error.code === -32602));
+      if (!isRangeOrPruned) {
         throw err;
       }
 
@@ -96,14 +98,15 @@ class ChargeWorker {
         if (candidateFrom > targetBlock) continue;
         try {
           console.warn(
-            `[ChargeWorker] RPC pruned logs before block ${fromBlock}; resuming scan from block ${candidateFrom}.`
+            `[ChargeWorker] RPC log window limited before block ${fromBlock}; resuming scan from block ${candidateFrom}.`
           );
           return await this.smartMandate.queryFilter(filter, candidateFrom, targetBlock);
         } catch (retryErr) {
           const retryMsg = (retryErr && (retryErr.message || String(retryErr))) || "";
-          const stillPruned =
-            /pruned history/i.test(retryMsg) || (retryErr && retryErr.error && retryErr.error.code === 4444);
-          if (!stillPruned) {
+          const stillLimited =
+            /pruned history|maximum block range|block range/i.test(retryMsg) ||
+            (retryErr && retryErr.error && (retryErr.error.code === 4444 || retryErr.error.code === -32005 || retryErr.error.code === -32602));
+          if (!stillLimited) {
             throw retryErr;
           }
         }
