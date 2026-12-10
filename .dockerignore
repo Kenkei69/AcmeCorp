@@ -1,0 +1,14 @@
+node_modules
+.git
+.env
+.env.*
+!.env.example
+.appdata
+.localappdata
+artifacts
+cache
+data
+test
+scripts
+contracts
+*.log

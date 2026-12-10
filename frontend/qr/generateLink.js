@@ -92,10 +92,74 @@ function isLoopbackUrl(urlStr) {
 }
 
 /**
- * Returns configured checkout base URL from environment if present.
+ * Checks whether a URL points to a private LAN range or loopback.
+ * @param {string} urlStr
+ * @returns {boolean}
+ */
+function isPrivateOrLanAddress(urlStr) {
+  if (!urlStr || typeof urlStr !== "string") return false;
+  try {
+    const parsed = new URL(urlStr.includes("://") ? urlStr : `http://${urlStr}`);
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "0.0.0.0" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local")
+    ) {
+      return true;
+    }
+    if (host.startsWith("10.") || host.startsWith("192.168.")) {
+      return true;
+    }
+    const match = host.match(/^172\.(\d+)\./);
+    if (match) {
+      const second = parseInt(match[1], 10);
+      if (second >= 16 && second <= 31) return true;
+    }
+    return false;
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
+ * Verifies if a checkout URL is a valid public HTTPS URL (neither loopback nor private LAN).
+ * @param {string} urlStr
+ * @returns {boolean}
+ */
+function isPublicHttpsCheckoutUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== "string") return false;
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "https:") return false;
+    return !isPrivateOrLanAddress(urlStr);
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
+ * Returns configured checkout base URL from environment or platform-provided public origin.
  */
 function getCheckoutBaseUrl() {
-  return process.env.CHECKOUT_BASE_URL || process.env.PHONE_CHECKOUT_BASE_URL || null;
+  const direct =
+    process.env.CHECKOUT_BASE_URL ||
+    process.env.PHONE_CHECKOUT_BASE_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    null;
+  if (direct) return direct.trim();
+
+  if (process.env.RAILWAY_PUBLIC_DOMAIN) {
+    const dom = process.env.RAILWAY_PUBLIC_DOMAIN.trim();
+    return /^https?:\/\//i.test(dom) ? dom : `https://${dom}`;
+  }
+  if (process.env.FLY_APP_NAME) {
+    return `https://${process.env.FLY_APP_NAME.trim()}.fly.dev`;
+  }
+  return null;
 }
 
 /**
@@ -218,6 +282,8 @@ module.exports = {
   loadContractsConfig,
   isValidPayoutAddress,
   isLoopbackUrl,
+  isPrivateOrLanAddress,
+  isPublicHttpsCheckoutUrl,
   getCheckoutBaseUrl,
 };
 

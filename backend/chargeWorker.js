@@ -73,6 +73,46 @@ class ChargeWorker {
   }
 
   /**
+   * Query contract events with automatic fallback when an RPC node has pruned old logs.
+   */
+  async _queryFilterSafe(filter, fromBlock, targetBlock) {
+    try {
+      return await this.smartMandate.queryFilter(filter, fromBlock, targetBlock);
+    } catch (err) {
+      const msg = (err && (err.message || String(err))) || "";
+      const isPruned = /pruned history/i.test(msg) || (err && err.error && err.error.code === 4444);
+      if (!isPruned) {
+        throw err;
+      }
+
+      // Clamp back within recent RPC retention windows so the daemon advances past pruned gaps.
+      const fallbackStarts = [
+        Math.max(fromBlock + 1, targetBlock - 5000),
+        Math.max(fromBlock + 1, targetBlock - 1000),
+        targetBlock,
+      ];
+
+      for (const candidateFrom of fallbackStarts) {
+        if (candidateFrom > targetBlock) continue;
+        try {
+          console.warn(
+            `[ChargeWorker] RPC pruned logs before block ${fromBlock}; resuming scan from block ${candidateFrom}.`
+          );
+          return await this.smartMandate.queryFilter(filter, candidateFrom, targetBlock);
+        } catch (retryErr) {
+          const retryMsg = (retryErr && (retryErr.message || String(retryErr))) || "";
+          const stillPruned =
+            /pruned history/i.test(retryMsg) || (retryErr && retryErr.error && retryErr.error.code === 4444);
+          if (!stillPruned) {
+            throw retryErr;
+          }
+        }
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Scan confirmed events (MandateRegistered, ChargePaid, MandateRevoked)
    * from cursor.lastScannedBlock up to targetBlock.
    */
@@ -87,7 +127,7 @@ class ChargeWorker {
 
     // 1. Scan MandateRegistered events
     const regFilter = this.smartMandate.filters.MandateRegistered();
-    const registeredEvents = await this.smartMandate.queryFilter(regFilter, fromBlock, targetBlock);
+    const registeredEvents = await this._queryFilterSafe(regFilter, fromBlock, targetBlock);
     for (const evt of registeredEvents) {
       const args = evt.args;
       const mandateId = args.mandateId;
@@ -108,7 +148,7 @@ class ChargeWorker {
 
     // 2. Scan ChargePaid events (covers self, batch, and third-party submissions)
     const paidFilter = this.smartMandate.filters.ChargePaid();
-    const paidEvents = await this.smartMandate.queryFilter(paidFilter, fromBlock, targetBlock);
+    const paidEvents = await this._queryFilterSafe(paidFilter, fromBlock, targetBlock);
     for (const evt of paidEvents) {
       const args = evt.args;
       const mandateId = args.mandateId.toLowerCase();
@@ -141,7 +181,7 @@ class ChargeWorker {
 
     // 3. Scan MandateRevoked events
     const revokedFilter = this.smartMandate.filters.MandateRevoked();
-    const revokedEvents = await this.smartMandate.queryFilter(revokedFilter, fromBlock, targetBlock);
+    const revokedEvents = await this._queryFilterSafe(revokedFilter, fromBlock, targetBlock);
     for (const evt of revokedEvents) {
       const args = evt.args;
       const mandateId = args.mandateId.toLowerCase();

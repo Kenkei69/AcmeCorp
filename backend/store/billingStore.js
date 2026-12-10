@@ -10,7 +10,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const DEFAULT_STORE_DIR = path.join(__dirname, "..", "..", "data");
+const DEFAULT_STORE_DIR = process.env.DATA_DIR || process.env.STORE_DIR || path.join(__dirname, "..", "..", "data");
 
 class BillingStore {
   constructor(options = {}) {
@@ -226,3 +226,4 @@ class BillingStore {
 }
 
 module.exports = BillingStore;
+module.exports.BillingStore = BillingStore;

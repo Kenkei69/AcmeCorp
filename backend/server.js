@@ -103,15 +103,26 @@ function getStore() {
       chainId: config.network.chainId || 31337,
       contractAddress: contractAddr,
       deploymentBlock: deploymentBlock,
+      storeDir: process.env.DATA_DIR || process.env.STORE_DIR,
     });
   }
   return globalStore;
 }
 
+function isSepoliaMode(config) {
+  return Boolean(
+    process.env.NETWORK === "sepolia" ||
+      process.env.CHAIN_ID === "11155111" ||
+      (config && config.network && config.network.chainId === 11155111)
+  );
+}
+
 function getWorker() {
   if (!globalWorker) {
     const config = loadContractsConfig();
-    const rpcUrl = config.network.rpcUrl || "http://127.0.0.1:8545";
+    const isSepolia = isSepoliaMode(config);
+    // Prefer server-side SEPOLIA_RPC_URL so private RPC credentials stay off client endpoints.
+    const rpcUrl = (isSepolia && process.env.SEPOLIA_RPC_URL) || config.network.rpcUrl || "http://127.0.0.1:8545";
     const provider = new ethers.JsonRpcProvider(rpcUrl);
     // Use dedicated keeper private key from environment or fallback to Hardhat account #3
     const keeperPrivateKey = process.env.KEEPER_PRIVATE_KEY || "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6";
@@ -196,6 +207,20 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    // 0. Healthcheck endpoint for cloud platforms (Render, Fly.io, Railway)
+    if (pathname === "/healthz" && method === "GET") {
+      const config = loadContractsConfig();
+      const store = getStore();
+      sendJson(res, 200, {
+        ok: true,
+        chainId: config.network.chainId,
+        network: config.network.name || (isSepoliaMode(config) ? "sepolia" : "localhost"),
+        keeperActive: Boolean(globalWorker && globalWorker.timer),
+        lastScannedBlock: store.getCursor().lastScannedBlock,
+      });
+      return;
+    }
+
     // 1. API: Create New Checkout Session
     if (pathname === "/api/checkout/new" && method === "POST") {
       try {
@@ -247,7 +272,7 @@ const server = http.createServer(async (req, res) => {
 
     // 4. API: Local Faucet Minting (Disabled in Sepolia mode)
     if (pathname === "/api/faucet" && method === "POST") {
-      const isSepolia = process.env.NETWORK === "sepolia" || process.env.CHAIN_ID === "11155111";
+      const isSepolia = isSepoliaMode(loadContractsConfig());
       if (isSepolia) {
         sendJson(res, 403, { error: "Public faucet is disabled in Sepolia network mode. Tokens are distributed by authorized operator." });
         return;
@@ -275,7 +300,7 @@ const server = http.createServer(async (req, res) => {
     // 5. API: Dynamic Network info
     if (pathname === "/api/network" && method === "GET") {
       const config = loadContractsConfig();
-      const isSepolia = config.network.chainId === 11155111 || process.env.NETWORK === "sepolia";
+      const isSepolia = isSepoliaMode(config);
       const baseUrl = getCheckoutBaseUrl();
       const loopback = baseUrl ? isLoopbackUrl(baseUrl) : null;
       sendJson(res, 200, {
@@ -308,7 +333,7 @@ const server = http.createServer(async (req, res) => {
 
     // 7. Phase 3A API: Trigger One Worker Tick (Disabled in Sepolia mode)
     if (pathname === "/api/worker/tick" && method === "POST") {
-      const isSepolia = process.env.NETWORK === "sepolia" || process.env.CHAIN_ID === "11155111";
+      const isSepolia = isSepoliaMode(loadContractsConfig());
       if (isSepolia) {
         sendJson(res, 403, { error: "Manual worker tick endpoint is disabled in Sepolia mode. Background daemon executes scheduled ticks." });
         return;
@@ -365,7 +390,7 @@ function startServer(port = PORT) {
       console.log(`======================================================\n`);
 
       const config = loadContractsConfig();
-      const isSepolia = process.env.NETWORK === "sepolia" || process.env.CHAIN_ID === "11155111" || (config && config.network && config.network.chainId === 11155111);
+      const isSepolia = isSepoliaMode(config);
       if (isSepolia) {
         const worker = getWorker();
         worker.start();
@@ -377,7 +402,20 @@ function startServer(port = PORT) {
   });
 }
 
+function shutdownGracefully(signal) {
+  console.log(`\n[Server] Received ${signal}, shutting down keeper and HTTP server...`);
+  if (globalWorker) {
+    globalWorker.stop();
+  }
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+
 if (require.main === module) {
+  process.on("SIGTERM", () => shutdownGracefully("SIGTERM"));
+  process.on("SIGINT", () => shutdownGracefully("SIGINT"));
   startServer();
 }
 
