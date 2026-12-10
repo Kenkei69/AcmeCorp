@@ -2,13 +2,13 @@
   "version": 2,
   "functions": {
     "api/index.js": {
-      "includeFiles": "{backend,frontend}/**"
+      "includeFiles": "frontend/**"
     }
   },
   "rewrites": [
     {
       "source": "/(.*)",
-      "destination": "/api/index"
+      "destination": "/api/index.js?__path=/$1"
     }
   ]
 }
